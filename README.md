@@ -62,11 +62,11 @@ You then see:
 ### Live and Community
 
 - **Live:**
-  - drivers online and a 24-hour chart;
-  - servers with in-game time, and service status;
-  - the busiest cities, popular trucks and upcoming convoys.
+  - drivers online out of all slots, per server;
+  - how many are driving or parked, their average speed and the buses on the road;
+  - road events (accidents, roadworks, police checks) and popular truck brands.
 
-  The data comes from the community APIs at [stats.haulmp.online](https://stats.haulmp.online) and [events.haulmp.online](https://events.haulmp.online).
+  The data comes only from HaulMP's own APIs: `haulmp.com/api/status`, `map.haulmp.com/api/servers` and `map.haulmp.com/api/live`.
 - **Community:** links to HaulMP and the haulmp.online tools: route planner, convoy calculator, guide and more.
 
 | Live | Community |

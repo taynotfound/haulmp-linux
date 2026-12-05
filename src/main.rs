@@ -134,7 +134,6 @@ enum Msg {
     BenchDone,
     Estimate(sys::Estimate),
     Live(Result<net::Live, String>),
-    Events(Result<Vec<net::Event>, String>),
     Exe(PathBuf),
     Toast(String),
     TaskDone,
@@ -226,8 +225,6 @@ struct App {
     live_err: Option<String>,
     live_at: Option<Instant>,
     live_fetching: bool,
-    events: Vec<net::Event>,
-    events_err: Option<String>,
     onboarding: Option<Onboarding>,
     toast: Option<(String, Instant)>,
 }
@@ -266,8 +263,6 @@ impl App {
             live_err: None,
             live_at: None,
             live_fetching: false,
-            events: Vec::new(),
-            events_err: None,
             onboarding,
             toast: None,
         };
@@ -431,7 +426,6 @@ impl App {
         let bus = self.bus.clone();
         std::thread::spawn(move || {
             bus.send(Msg::Live(net::fetch_live()));
-            bus.send(Msg::Events(net::fetch_events()));
         });
     }
 
@@ -570,13 +564,6 @@ impl App {
                         Err(e) => self.live_err = Some(e),
                     }
                 }
-                Msg::Events(r) => match r {
-                    Ok(e) => {
-                        self.events = e;
-                        self.events_err = None;
-                    }
-                    Err(e) => self.events_err = Some(e),
-                },
                 Msg::Exe(p) => {
                     self.state.exe = Some(p);
                     self.state.save();
@@ -627,7 +614,7 @@ impl App {
             }
         }
 
-        if self.live_at.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+        if self.live_at.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
             self.fetch_live();
         }
     }
@@ -1756,7 +1743,7 @@ impl App {
                 ui.label(RichText::new(if exe.is_some() { "Ready" } else { "Missing" }).color(c));
             });
             if let Some(l) = self.live.as_ref().filter(|l| !l.client_version.is_empty()) {
-                row(ui, false, "Latest HaulMP", "", |ui| {
+                row(ui, false, "Latest HaulMP", &format!("Released {}", l.client_date), |ui| {
                     ui.label(RichText::new(&l.client_version).color(weak(ui)));
                 });
             }
@@ -1863,7 +1850,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.heading("Live on HaulMP");
                 let c = weak(ui);
-                ui.label(RichText::new("From stats.haulmp.online and events.haulmp.online, refreshed every minute.").color(c));
+                ui.label(RichText::new("From HaulMP's own status and live map, refreshed every 30 seconds.").color(c));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add_enabled(!self.live_fetching, egui::Button::new("Refresh")).clicked() {
@@ -1893,113 +1880,65 @@ impl App {
 
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             panel(ui, "Right Now", |ui| {
-                let stats = [
-                    ("Drivers online", format!("{} / {}", l.players, l.capacity)),
-                    ("Driving", l.moving.to_string()),
-                    ("Average speed", format!("{:.0} km/h", l.avg_speed)),
-                    ("Convoys", l.convoys_now.to_string()),
-                    ("Road events", l.road_events.to_string()),
-                    ("Record", l.record.to_string()),
-                ];
+                let online = if l.capacity > 0 { format!("{} / {}", l.players, l.capacity) } else { l.players.to_string() };
+                let mut stats = vec![("Drivers online", online)];
+                if l.on_map > 0 {
+                    stats.push(("Driving", l.moving.to_string()));
+                    stats.push(("Parked", (l.on_map - l.moving).to_string()));
+                    stats.push(("Average speed", format!("{:.0} km/h", l.avg_speed)));
+                    stats.push(("Buses", l.coaches.to_string()));
+                }
+                stats.push(("Road events", l.road_events_total.to_string()));
                 ui.columns(stats.len(), |cols| {
                     for (ui, (name, value)) in cols.iter_mut().zip(stats) {
                         ui.label(RichText::new(value).font(FontId::new(22.0, bold())));
                         ui.label(RichText::new(name).color(weak(ui)).small());
                     }
                 });
+                if l.on_map > 0 {
+                    ui.add_space(6.0);
+                    note(ui, "Driving, parked, speed and buses come from the live map, which shows Europe 1.");
+                }
             });
 
-            panel(ui, "Drivers Online, Last 24 Hours", |ui| {
-                note(ui, format!("Peak {} · average {}", l.peak, l.average));
-                chart(ui, &l.history);
-            });
-
-            let now_ms = net::now_secs() as f64 * 1000.0;
             ui.columns(2, |cols| {
                 let ui = &mut cols[0];
                 group(ui, "Servers", |ui| {
+                    let total = l.players.max(1);
                     for (i, s) in l.servers.iter().enumerate() {
-                        let sub = s.game_time(now_ms).map(|t| format!("In-game time {t}")).unwrap_or_default();
-                        row(ui, i == 0, s.name.as_str(), &sub, |ui| {
-                            if !s.online {
-                                ui.label(RichText::new("Offline").color(ui.visuals().error_fg_color));
-                            }
-                            ui.label(RichText::new(format!("{} / {}", s.players, s.capacity)).color(weak(ui)));
-                            meter(ui, s.players as f32 / s.capacity.max(1) as f32, 90.0);
+                        row(ui, i == 0, s.name.as_str(), if s.online { "" } else { "Offline" }, |ui| {
+                            ui.label(RichText::new(format!("{} drivers", s.players)).color(weak(ui)));
+                            meter(ui, s.players as f32 / total as f32, 90.0);
+                            dot(ui, if s.online { GOOD } else { BAD });
                         });
                     }
                 });
-                group(ui, "Services", |ui| {
-                    for (i, (name, ok, ms)) in l.services.iter().enumerate() {
-                        row(ui, i == 0, name.as_str(), "", |ui| {
-                            if *ok {
-                                ui.label(RichText::new(format!("{ms} ms")).color(weak(ui)));
-                                dot(ui, GOOD);
-                            } else {
-                                ui.label(RichText::new("Down").color(ui.visuals().error_fg_color));
-                            }
-                        });
-                    }
-                });
-                group(ui, "Busiest Cities", |ui| {
-                    for (i, (city, country, n)) in l.cities.iter().take(8).enumerate() {
-                        row(ui, i == 0, city.as_str(), country, |ui| {
-                            ui.label(RichText::new(format!("{n} drivers")).color(weak(ui)));
-                        });
-                    }
-                });
+                if !l.trucks.is_empty() {
+                    group(ui, "Popular Trucks", |ui| {
+                        let max = l.trucks[0].1.max(1);
+                        for (i, (brand, n)) in l.trucks.iter().take(8).enumerate() {
+                            row(ui, i == 0, brand.as_str(), "", |ui| {
+                                ui.label(RichText::new(n.to_string()).color(weak(ui)));
+                                meter(ui, *n as f32 / max as f32, 120.0);
+                            });
+                        }
+                    });
+                    note(ui, "Brands of the drivers HaulMP lists in its status.");
+                }
 
                 let ui = &mut cols[1];
-                group(ui, "Upcoming Convoys", |ui| {
-                    if let Some(e) = &self.events_err {
-                        row(ui, true, "Could not load events", e, |_| {});
-                    } else if self.events.is_empty() {
-                        row(ui, true, "No convoys planned right now", "", |_| {});
+                group(ui, "Road Events", |ui| {
+                    if l.road_events.is_empty() {
+                        row(ui, true, "No road events right now", "", |_| {});
                     }
-                    let now = net::now_secs();
-                    for (i, ev) in self.events.iter().enumerate() {
-                        row_with(
-                            ui,
-                            i == 0,
-                            |ui| {
-                                ui.label(bold_text(&ev.title));
-                                ui.label(format!("{}  →  {}", ev.from, ev.to));
-                                note(
-                                    ui,
-                                    format!(
-                                        "Departs {} · meet-up {} · {}{}",
-                                        net::local_time(ev.departure, true),
-                                        net::local_time(ev.meetup, false),
-                                        ev.server,
-                                        if ev.organizer.is_empty() { String::new() } else { format!(" · by {}", ev.organizer) }
-                                    ),
-                                );
-                                if !ev.dlc.is_empty() || ev.voice_url.starts_with("https://") {
-                                    ui.horizontal(|ui| {
-                                        if !ev.dlc.is_empty() {
-                                            ui.label(RichText::new(format!("Needs DLC: {}", ev.dlc)).color(ui.visuals().warn_fg_color).small());
-                                        }
-                                        if ev.voice_url.starts_with("https://") {
-                                            link_text(ui, "Voice chat", &ev.voice_url);
-                                        }
-                                    });
-                                }
-                            },
-                            |ui| {
-                                ui.label(RichText::new(net::relative(ev.departure - now)).color(ui.visuals().hyperlink_color));
-                            },
-                        );
-                    }
-                    link_row(ui, false, true, "All events", "Sign up and see past convoys", "https://events.haulmp.online");
-                });
-                group(ui, "Popular Trucks", |ui| {
-                    let max = l.trucks.iter().map(|t| t.1).max().unwrap_or(1).max(1);
-                    for (i, (brand, n)) in l.trucks.iter().take(8).enumerate() {
-                        row(ui, i == 0, brand.as_str(), "", |ui| {
-                            ui.label(RichText::new(n.to_string()).color(weak(ui)));
-                            meter(ui, *n as f32 / max as f32, 120.0);
+                    for (i, (kind, count, names)) in l.road_events.iter().enumerate() {
+                        row(ui, i == 0, road_event_label(kind), &names.join(" · "), |ui| {
+                            ui.label(RichText::new(count.to_string()).color(weak(ui)));
                         });
                     }
+                });
+                group(ui, "Map", |ui| {
+                    link_row(ui, true, true, "Open the live map", "Every truck on the road, in your browser", "https://map.haulmp.com");
                 });
             });
         });
@@ -2206,69 +2145,24 @@ impl App {
     }
 }
 
-fn chart(ui: &mut Ui, pts: &[(f64, f64)]) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 170.0), Sense::hover());
-    let p = ui.painter_at(rect);
-    let (line_c, grid_c, label_c) = (accent(ui), hairline(ui), weak(ui));
-    let small = FontId::proportional(11.0);
-    if pts.len() < 2 {
-        p.text(rect.center(), Align2::CENTER_CENTER, "No history yet", small, label_c);
-        return;
-    }
-    let plot = Rect::from_min_max(rect.min + vec2(40.0, 6.0), rect.max - vec2(6.0, 20.0));
-    let (t0, t1) = (pts[0].0, pts[pts.len() - 1].0);
-    // three gridlines on round numbers: step = 1, 2, 2.5 or 5 × 10^n
-    let raw = pts.iter().map(|p| p.1).fold(1.0, f64::max) * 1.05 / 3.0;
-    let mag = 10f64.powf(raw.log10().floor());
-    let ymax = [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * mag).find(|s| *s >= raw).unwrap_or(raw) * 3.0;
-    let at = |(t, y): (f64, f64)| {
-        pos2(plot.left() + ((t - t0) / (t1 - t0).max(1.0)) as f32 * plot.width(), plot.bottom() - (y / ymax) as f32 * plot.height())
-    };
-    for i in 0..=3 {
-        let py = plot.bottom() - plot.height() * i as f32 / 3.0;
-        p.line_segment([pos2(plot.left(), py), pos2(plot.right(), py)], Stroke::new(1.0, grid_c));
-        p.text(pos2(plot.left() - 6.0, py), Align2::RIGHT_CENTER, format!("{:.0}", ymax * i as f64 / 3.0), small.clone(), label_c);
-    }
-    for i in 0..=4 {
-        let frac = i as f64 / 4.0;
-        let align = [Align2::LEFT_TOP, Align2::CENTER_TOP, Align2::CENTER_TOP, Align2::CENTER_TOP, Align2::RIGHT_TOP][i];
-        let t = t0 + (t1 - t0) * frac;
-        p.text(pos2(plot.left() + plot.width() * frac as f32, plot.bottom() + 5.0), align, net::local_time((t / 1000.0) as i64, false), small.clone(), label_c);
-    }
-    let line: Vec<Pos2> = pts.iter().map(|&q| at(q)).collect();
-    let mut mesh = egui::Mesh::default();
-    for (i, q) in line.iter().enumerate() {
-        mesh.colored_vertex(*q, line_c.gamma_multiply(0.2));
-        mesh.colored_vertex(pos2(q.x, plot.bottom()), line_c.gamma_multiply(0.02));
-        if i > 0 {
-            let b = (i as u32) * 2;
-            mesh.add_triangle(b - 2, b - 1, b);
-            mesh.add_triangle(b - 1, b + 1, b);
-        }
-    }
-    p.add(Shape::mesh(mesh));
-    p.add(Shape::line(line.clone(), Stroke::new(2.0, line_c)));
-    if let Some(h) = resp.hover_pos() {
-        if let Some((i, q)) = line.iter().enumerate().min_by(|a, b| (a.1.x - h.x).abs().total_cmp(&(b.1.x - h.x).abs())) {
-            p.line_segment([pos2(q.x, plot.top()), pos2(q.x, plot.bottom())], Stroke::new(1.0, label_c));
-            p.circle_filled(*q, 4.0, line_c);
-            let label = format!("{}: {:.0} drivers", net::local_time((pts[i].0 / 1000.0) as i64, false), pts[i].1);
-            let galley = p.layout_no_wrap(label, FontId::proportional(12.5), Color32::WHITE);
-            let pos = pos2((q.x + 12.0).min(plot.right() - galley.size().x - 14.0), plot.top() + 4.0);
-            let bg = Rect::from_min_size(pos - vec2(8.0, 5.0), galley.size() + vec2(16.0, 10.0));
-            p.rect_filled(bg, CornerRadius::same(255), Color32::from_rgb(52, 52, 56));
-            p.galley(pos, galley, Color32::WHITE);
-        }
-    }
-}
-
 fn save_png(path: &std::path::Path, img: &egui::ColorImage) -> Result<(), String> {
     let file = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
-    let mut enc = png::Encoder::new(file, img.size()[0] as u32, img.size()[1] as u32);
+    let mut enc = png::Encoder::new(file, img.resolution()[0] as u32, img.resolution()[1] as u32);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let data: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
     enc.write_header().and_then(|mut w| w.write_image_data(&data)).map_err(|e| e.to_string())
+}
+
+fn road_event_label(kind: &str) -> String {
+    match kind {
+        "accident" => "Accidents".into(),
+        "police" => "Police checks".into(),
+        "roadworks" => "Roadworks".into(),
+        "debris" => "Debris on the road".into(),
+        "checkpoint" => "Checkpoints".into(),
+        k => capitalize(k),
+    }
 }
 
 fn is_alert(line: &str) -> bool {

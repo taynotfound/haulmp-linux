@@ -1,5 +1,4 @@
-//! HTTP: HaulMP installer download, community live stats and events.
-//! stats.haulmp.online and events.haulmp.online are free community APIs (not run by HaulMP).
+//! HTTP: the HaulMP installer download and HaulMP's own APIs (haulmp.com/api/status, map.haulmp.com).
 
 use serde_json::Value;
 use std::fs;
@@ -8,8 +7,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const INSTALLER_URL: &str = "https://accounts.haulmp.com/download";
-const STATS_URL: &str = "https://stats.haulmp.online/api/stats?server=all&range=24h";
-const EVENTS_URL: &str = "https://events.haulmp.online/api/events";
+const SERVERS_URL: &str = "https://map.haulmp.com/api/servers";
+const LIVE_URL: &str = "https://map.haulmp.com/api/live";
+const STATUS_URL: &str = "https://haulmp.com/api/status";
 /// Code-signing subject on the official HaulMP-Setup.exe.
 const INSTALLER_SIGNER: &[u8] = b"Kyle Luke Emmerson";
 
@@ -82,46 +82,33 @@ pub fn installer_ok(path: &Path) -> bool {
 
 // ------------------------------------------------------------------ live data
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Server {
     pub name: String,
     pub online: bool,
     pub players: u64,
-    pub capacity: u64,
-    /// in-game minutes at `clock_at` (unix ms), advancing one minute per `clock_rate` ms
-    pub clock_minutes: f64,
-    pub clock_rate: f64,
-    pub clock_at: f64,
-}
-
-impl Server {
-    pub fn game_time(&self, now_ms: f64) -> Option<String> {
-        if self.clock_rate <= 0.0 {
-            return None;
-        }
-        let m = (self.clock_minutes + (now_ms - self.clock_at) / self.clock_rate) as i64;
-        Some(format!("{:02}:{:02}", m.rem_euclid(1440) / 60, m.rem_euclid(60)))
-    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Live {
+    /// players on all servers
     pub players: u64,
-    pub capacity: u64,
-    pub moving: u64,
-    pub record: u64,
-    pub road_events: u64,
-    pub convoys_now: u64,
-    pub avg_speed: f64,
-    pub client_version: String,
     pub servers: Vec<Server>,
-    pub services: Vec<(String, bool, u64)>,
-    pub cities: Vec<(String, String, u64)>,
+    /// from the live map: drivers moving faster than 5 km/h, the rest parked
+    pub on_map: u64,
+    pub moving: u64,
+    pub avg_speed: f64,
+    pub coaches: u64,
+    /// road events by kind, most first: (kind, count, a few example names)
+    pub road_events: Vec<(String, u64, Vec<String>)>,
+    pub road_events_total: u64,
+    /// from haulmp.com/api/status
+    pub capacity: u64,
+    pub client_version: String,
+    /// "2026-11-28"
+    pub client_date: String,
+    /// truck brands of nearby-listed drivers, most first
     pub trucks: Vec<(String, u64)>,
-    /// total players over the last 24 h: (unix ms, players)
-    pub history: Vec<(f64, f64)>,
-    pub peak: u64,
-    pub average: u64,
 }
 
 fn s(v: &Value, p: &str) -> String {
@@ -134,153 +121,64 @@ fn arr<'a>(v: &'a Value, p: &str) -> &'a [Value] {
     v.pointer(p).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
 }
 
-pub fn parse_live(v: &Value) -> Live {
-    let mut history: std::collections::BTreeMap<i64, f64> = Default::default();
-    // points are [bucket index, value]; a bucket starts at from + index × bucketMinutes
-    let from = v.pointer("/statsHistory/from").and_then(Value::as_f64).unwrap_or(0.0);
-    let bucket_ms = v.pointer("/statsHistory/bucketMinutes").and_then(Value::as_f64).filter(|m| *m > 0.0).unwrap_or(10.0) * 60_000.0;
-    if let Some(series) = v.pointer("/statsHistory/series").and_then(Value::as_object) {
-        for points in series.values().filter_map(Value::as_array) {
-            for p in points {
-                if let (Some(t), Some(y)) = (p.get(0).and_then(Value::as_f64), p.get(1).and_then(Value::as_f64)) {
-                    *history.entry((from + t * bucket_ms) as i64).or_default() += y;
-                }
-            }
+/// `servers` is map.haulmp.com/api/servers, `live` is map.haulmp.com/api/live, `status` is haulmp.com/api/status.
+pub fn parse_live(servers: &Value, live: &Value, status: &Value) -> Live {
+    let servers: Vec<Server> = servers
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .map(|x| Server { name: s(x, "/name"), online: x.pointer("/online").and_then(Value::as_bool).unwrap_or(false), players: n(x, "/players") as u64 })
+        .collect();
+    let players = arr(live, "/players");
+    let speeds: Vec<f64> = players.iter().map(|p| n(p, "/speed")).filter(|v| *v >= 5.0).collect();
+    let mut kinds: std::collections::BTreeMap<String, (u64, Vec<String>)> = Default::default();
+    for e in arr(live, "/events") {
+        let k = kinds.entry(s(e, "/kind")).or_default();
+        k.0 += 1;
+        if k.1.len() < 3 {
+            k.1.push(s(e, "/name"));
         }
     }
-    let notes = s(v, "/status/client/notes");
+    let mut road_events: Vec<(String, u64, Vec<String>)> = kinds.into_iter().map(|(k, (c, names))| (k, c, names)).collect();
+    road_events.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut brands: std::collections::BTreeMap<String, u64> = Default::default();
+    for d in arr(status, "/drivers") {
+        if let Some(b) = s(d, "/model").split_whitespace().next() {
+            *brands.entry(b.to_string()).or_default() += 1;
+        }
+    }
+    let mut trucks: Vec<(String, u64)> = brands.into_iter().collect();
+    trucks.sort_by(|a, b| b.1.cmp(&a.1));
+    let notes = s(status, "/client/notes");
     Live {
-        players: n(v, "/status/players/online") as u64,
-        capacity: n(v, "/status/players/capacity") as u64,
-        moving: n(v, "/status/players/moving") as u64,
-        record: n(v, "/statsOverview/record/players") as u64,
-        road_events: n(v, "/status/roadEventsCount") as u64,
-        convoys_now: n(v, "/deepStats/now/convoys") as u64,
-        avg_speed: n(v, "/liveTelemetry/avgMovingSpeedKmh"),
-        client_version: notes.split('.').take(3).collect::<Vec<_>>().join(".").trim().to_string(),
-        servers: arr(v, "/status/servers")
-            .iter()
-            .map(|x| Server {
-                name: s(x, "/name"),
-                online: x.pointer("/online").and_then(Value::as_bool).unwrap_or(false),
-                players: n(x, "/players") as u64,
-                capacity: n(x, "/capacity") as u64,
-                clock_minutes: n(x, "/clock/minutes") + n(x, "/clock/subMs") / n(x, "/clock/rate").max(1.0),
-                clock_rate: n(x, "/clock/rate"),
-                clock_at: n(x, "/clock/at"),
-            })
-            .collect(),
-        services: arr(v, "/services")
-            .iter()
-            .map(|x| (s(x, "/name"), x.pointer("/operational").and_then(Value::as_bool).unwrap_or(false), n(x, "/latencyMs") as u64))
-            .collect(),
-        cities: arr(v, "/deepStats/now/cities").iter().map(|x| (s(x, "/name"), s(x, "/country"), n(x, "/count") as u64)).collect(),
-        trucks: arr(v, "/truckPopularity/brands").iter().map(|x| (s(x, "/brand"), n(x, "/count") as u64)).collect(),
-        history: history.into_iter().map(|(t, y)| (t as f64, y)).collect(),
-        peak: n(v, "/statsHistory/peak/players") as u64,
-        average: n(v, "/statsHistory/average") as u64,
+        players: servers.iter().map(|s| s.players).sum(),
+        servers,
+        on_map: players.len() as u64,
+        moving: speeds.len() as u64,
+        avg_speed: if speeds.is_empty() { 0.0 } else { speeds.iter().sum::<f64>() / speeds.len() as f64 },
+        coaches: players.iter().filter(|p| s(p, "/v") == "coach").count() as u64,
+        road_events_total: road_events.iter().map(|e| e.1).sum(),
+        road_events,
+        capacity: n(status, "/maxPlayers") as u64,
+        // "HaulMP 0.86.10. Small fixes…" → "HaulMP 0.86.10"
+        client_version: notes.split(". ").next().unwrap_or("").trim_end_matches('.').to_string(),
+        client_date: s(status, "/client/publishedAt").chars().take(10).collect(),
+        trucks,
     }
 }
 
 pub fn fetch_live() -> Result<Live, String> {
-    get_json(STATS_URL).map(|v| parse_live(&v))
-}
-
-#[derive(Clone, Debug)]
-pub struct Event {
-    pub title: String,
-    pub server: String,
-    pub departure: i64,
-    pub meetup: i64,
-    pub from: String,
-    pub to: String,
-    pub organizer: String,
-    pub dlc: String,
-    pub voice_url: String,
-}
-
-pub fn parse_events(v: &Value, now: i64) -> Vec<Event> {
-    let place = |x: &Value, p: &str| {
-        let (city, depot) = (s(x, &format!("{p}/city")), s(x, &format!("{p}/depot")));
-        if depot.is_empty() { city } else { format!("{city} · {depot}") }
-    };
-    let mut out: Vec<Event> = arr(v, "/events")
-        .iter()
-        .filter(|x| s(x, "/status") == "approved")
-        .filter_map(|x| {
-            let departure = parse_iso(&s(x, "/departureAt"))?;
-            (departure > now - 3600).then(|| Event {
-                title: s(x, "/title"),
-                server: s(x, "/server"),
-                departure,
-                meetup: parse_iso(&s(x, "/meetupAt")).unwrap_or(departure),
-                from: place(x, "/from"),
-                to: place(x, "/to"),
-                organizer: { let o = s(x, "/organizer"); if o.is_empty() { s(x, "/owner/name") } else { o } },
-                dlc: s(x, "/dlc"),
-                voice_url: s(x, "/voiceUrl"),
-            })
-        })
-        .collect();
-    out.sort_by_key(|e| e.departure);
-    out
-}
-
-pub fn fetch_events() -> Result<Vec<Event>, String> {
-    get_json(EVENTS_URL).map(|v| parse_events(&v, now_secs()))
-}
-
-// ------------------------------------------------------------------ time
-
-pub fn now_secs() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
-}
-
-/// "2026-12-11T18:00:00.000Z" → unix seconds (UTC only, which is what the APIs send).
-pub fn parse_iso(t: &str) -> Option<i64> {
-    let num = |r: std::ops::Range<usize>| t.get(r)?.parse::<i64>().ok();
-    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    // days from civil (Howard Hinnant)
-    let y2 = if m <= 2 { y - 1 } else { y };
-    let era = y2.div_euclid(400);
-    let yoe = y2 - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some((era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss)
-}
-
-pub fn local_time(secs: i64, with_date: bool) -> String {
-    let t = secs as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-        return String::new();
-    }
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    if with_date {
-        format!("{} {} {}, {:02}:{:02}", DAYS[tm.tm_wday as usize % 7], tm.tm_mday, MONTHS[tm.tm_mon as usize % 12], tm.tm_hour, tm.tm_min)
-    } else {
-        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
-    }
-}
-
-pub fn relative(secs_from_now: i64) -> String {
-    let a = secs_from_now.abs();
-    let txt = if a < 3600 { format!("{} min", a / 60) } else if a < 86400 * 2 { format!("{} h", a / 3600) } else { format!("{} days", a / 86400) };
-    if secs_from_now >= 0 { format!("in {txt}") } else { format!("{txt} ago") }
+    // the server list is the core; the map and status only add detail, so they may fail on their own
+    let servers = get_json(SERVERS_URL)?;
+    let live = get_json(LIVE_URL).unwrap_or(Value::Null);
+    let status = get_json(STATUS_URL).unwrap_or(Value::Null);
+    Ok(parse_live(&servers, &live, &status))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn iso_parses() {
-        assert_eq!(parse_iso("1970-01-01T00:00:00.000Z"), Some(0));
-        assert_eq!(parse_iso("2026-12-11T18:00:00.000Z"), Some(1_797_012_000));
-        assert_eq!(parse_iso("garbage"), None);
-    }
 
     #[test]
     fn installer_check_rejects_junk() {
@@ -291,20 +189,20 @@ mod tests {
     }
 
     #[test]
-    fn live_and_events_parse() {
-        let v: Value = serde_json::from_str(r#"{"status":{"players":{"online":579,"capacity":4000,"moving":307},
-          "client":{"notes":"HaulMP 0.86.10. Small fixes.","publishedAt":"2026-11-28T11:50:52.039Z"},
-          "servers":[{"name":"Europe 1","online":true,"players":507,"capacity":4000,"clock":{"minutes":1440,"subMs":0,"rate":10000,"at":0}}]},
-          "statsHistory":{"series":{"a":[[1,2],[2,3]],"b":[[1,5]]}},"services":[{"name":"Website","operational":true,"latencyMs":59}]}"#).unwrap();
-        let l = parse_live(&v);
-        assert_eq!((l.players, l.client_version.as_str()), (579, "HaulMP 0.86.10"));
-        assert_eq!(l.history, vec![(600_000.0, 7.0), (1_200_000.0, 3.0)]);
-        assert_eq!(l.servers[0].game_time(600_000.0).as_deref(), Some("01:00"));
-        let e: Value = serde_json::from_str(r#"{"events":[{"status":"approved","title":"T","departureAt":"2026-12-11T18:00:00.000Z",
-          "from":{"city":"Poznań","depot":"FCP"},"to":{"city":"Luxembourg","depot":""},"owner":{"name":"Yogi"}},
-          {"status":"pending","title":"X","departureAt":"2026-12-11T18:00:00.000Z"}]}"#).unwrap();
-        let ev = parse_events(&e, 0);
-        assert_eq!(ev.len(), 1);
-        assert_eq!((ev[0].from.as_str(), ev[0].to.as_str(), ev[0].organizer.as_str()), ("Poznań · FCP", "Luxembourg", "Yogi"));
+    fn live_parses() {
+        let servers: Value = serde_json::from_str(r#"[{"id":"europe1","name":"Europe 1","online":true,"players":290},
+          {"id":"traffic","name":"Traffic 1","online":false,"players":36}]"#).unwrap();
+        let live: Value = serde_json::from_str(r#"{"players":[{"speed":80,"v":"coach"},{"speed":100},{"speed":0}],
+          "events":[{"kind":"police","name":"Police near Ulm"},{"kind":"accident","name":"A"},{"kind":"accident","name":"B"}]}"#).unwrap();
+        let status: Value = serde_json::from_str(r#"{"maxPlayers":4000,"drivers":[{"model":"Scania S"},{"model":"Scania R"},{"model":"DAF XF"}],
+          "client":{"notes":"HaulMP 0.86.10. Small fixes to the sign-in window.","publishedAt":"2026-11-28T11:50:52.039Z"}}"#).unwrap();
+        let l = parse_live(&servers, &live, &status);
+        assert_eq!((l.capacity, l.client_version.as_str(), l.client_date.as_str()), (4000, "HaulMP 0.86.10", "2026-11-28"));
+        assert_eq!(l.trucks[0], ("Scania".to_string(), 2));
+        assert_eq!(parse_live(&servers, &Value::Null, &Value::Null).players, 326);
+        assert_eq!((l.players, l.on_map, l.moving, l.coaches, l.road_events_total), (326, 3, 2, 1, 3));
+        assert_eq!(l.avg_speed, 90.0);
+        assert_eq!(l.road_events[0], ("accident".to_string(), 2, vec!["A".to_string(), "B".to_string()]));
+        assert!(!l.servers[1].online);
     }
 }
