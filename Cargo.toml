@@ -1,0 +1,20 @@
+[package]
+name = "haulmp-control"
+version = "0.1.0"
+edition = "2024"
+description = "Unofficial Linux launcher for HaulMP (Euro Truck Simulator 2 multiplayer). Made by Tay März, taymaerz.de. Not affiliated with HaulMP or haulmp.online."
+authors = ["Tay März <https://taymaerz.de>"]
+
+[dependencies]
+eframe = "0.38.0"
+libc = "0.2.191"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+ureq = "3.5.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

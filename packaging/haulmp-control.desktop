@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=HaulMP Control
+GenericName=HaulMP Launcher
+Comment=Set up, launch and watch HaulMP for Euro Truck Simulator 2 (unofficial)
+Exec=haulmp-control
+Icon=haulmp-control
+Terminal=false
+Categories=Game;
+Keywords=ETS2;Euro Truck Simulator;multiplayer;HaulMP;
+StartupWMClass=haulmp-control
