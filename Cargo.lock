@@ -1451,10 +1451,11 @@ dependencies = [
 
 [[package]]
 name = "haulmp-control"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "libc",
+ "png",
  "serde",
  "serde_json",
  "ureq",

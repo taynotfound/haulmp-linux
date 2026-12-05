@@ -132,6 +132,7 @@ enum Msg {
     SetupFinished(bool),
     Bench(Item),
     BenchDone,
+    Estimate(sys::Estimate),
     Live(Result<net::Live, String>),
     Events(Result<Vec<net::Event>, String>),
     Exe(PathBuf),
@@ -193,6 +194,7 @@ struct Onboarding {
     running: bool,
     finished: Option<bool>,
     menu_entry: bool,
+    page: usize,
 }
 
 struct App {
@@ -216,6 +218,10 @@ struct App {
     last_tail: Instant,
     bench: Vec<Item>,
     bench_running: bool,
+    estimate: Option<sys::Estimate>,
+    launch_at: Option<Instant>,
+    /// --screenshot: where to save the window, and whether it was requested yet
+    shot: Option<(PathBuf, bool)>,
     live: Option<net::Live>,
     live_err: Option<String>,
     live_at: Option<Instant>,
@@ -253,6 +259,9 @@ impl App {
             last_tail: Instant::now(),
             bench: Vec::new(),
             bench_running: false,
+            estimate: None,
+            launch_at: None,
+            shot: None,
             live: None,
             live_err: None,
             live_at: None,
@@ -270,6 +279,17 @@ impl App {
         };
         app.refresh();
         app.fetch_live();
+        // for screenshots and support: --check runs the system check, --setup-page N opens a setup page
+        let arg = |name: &str| std::env::args().skip_while(|a| a != name).nth(1);
+        if std::env::args().any(|a| a == "--check") {
+            app.run_bench();
+        }
+        app.shot = arg("--screenshot").map(|p| (PathBuf::from(p), false));
+        if let Some(p) = arg("--setup-page").and_then(|p| p.parse().ok()) {
+            let mut ob = new_onboarding();
+            ob.page = p;
+            app.onboarding = Some(ob);
+        }
         app
     }
 
@@ -345,6 +365,7 @@ impl App {
         if !self.procs.is_empty() {
             return self.toast("HaulMP is already running");
         }
+        self.launch_at = Some(Instant::now());
         self.spawn("launching", move |bus| {
             let log = bus.sink("launcher");
             match core::launch(&inst, &exe, &log) {
@@ -376,6 +397,7 @@ impl App {
     }
 
     fn stop(&mut self) {
+        self.launch_at = None;
         let procs: Vec<core::Proc> = self.procs.iter().map(|p| core::Proc { pid: p.pid, name: p.name.clone() }).collect();
         let inst = self.inst.clone().ok();
         for p in &procs {
@@ -390,11 +412,13 @@ impl App {
             return;
         }
         self.bench.clear();
+        self.estimate = None;
         self.bench_running = true;
         let inst = self.inst.clone().ok();
         let bus = self.bus.clone();
         std::thread::spawn(move || {
-            sys::run_all(inst.as_ref(), |it| bus.send(Msg::Bench(it)));
+            let e = sys::run_all(inst.as_ref(), |it| bus.send(Msg::Bench(it)));
+            bus.send(Msg::Estimate(e));
             bus.send(Msg::BenchDone);
         });
     }
@@ -420,6 +444,7 @@ impl App {
         *ob = new_onboarding();
         ob.running = true;
         self.bench.clear();
+        self.estimate = None;
         self.bench_running = true;
         let exe_known = self.state.exe.clone().filter(|p| net::installer_ok(p));
         let bus = self.bus.clone();
@@ -448,7 +473,7 @@ impl App {
             step(1, Step::Running, "Testing CPU, memory, GPU and drives (about 20 seconds)…");
             let mut worst = Kind::Good;
             let mut problems = Vec::new();
-            sys::run_all(Some(&inst), |it| {
+            let est = sys::run_all(Some(&inst), |it| {
                 if matches!(it.kind, Kind::Bad | Kind::Warn) {
                     problems.push(it.title.clone());
                     if it.kind == Kind::Bad || worst == Kind::Good {
@@ -457,6 +482,7 @@ impl App {
                 }
                 bus.send(Msg::Bench(it));
             });
+            bus.send(Msg::Estimate(est));
             bus.send(Msg::BenchDone);
             if problems.is_empty() {
                 step(1, Step::Done, "Everything looks good");
@@ -524,11 +550,15 @@ impl App {
                     if let Some(ob) = &mut self.onboarding {
                         ob.running = false;
                         ob.finished = Some(ok);
+                        if ok {
+                            ob.page = 3;
+                        }
                     }
                     self.refresh();
                 }
                 Msg::Bench(it) => self.bench.push(it),
                 Msg::BenchDone => self.bench_running = false,
+                Msg::Estimate(e) => self.estimate = Some(e),
                 Msg::Live(r) => {
                     self.live_fetching = false;
                     self.live_at = Some(Instant::now());
@@ -609,6 +639,7 @@ fn new_onboarding() -> Onboarding {
         running: false,
         finished: None,
         menu_entry: true,
+        page: 0,
     }
 }
 
@@ -950,12 +981,8 @@ fn link_text(ui: &mut Ui, text: &str, url: &str) {
 }
 
 fn meter(ui: &mut Ui, frac: f32, width: f32) {
-    let (r, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(r, CornerRadius::same(3), ui.visuals().widgets.inactive.bg_fill);
-    let mut f = r;
-    f.set_width((r.width() * frac.clamp(0.0, 1.0)).max(6.0));
-    p.rect_filled(f, CornerRadius::same(3), accent(ui));
+    let a = accent(ui);
+    bar(ui, frac, width, a);
 }
 
 /// An AdwBanner-like message.
@@ -975,8 +1002,11 @@ fn message(ui: &mut Ui, color: Color32, head: &str, body: &str) {
 /// The app icon (assets/haulmp-control.svg), painted so no SVG renderer is needed.
 fn logo(ui: &mut Ui, size: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let p = ui.painter();
-    let s = size / 256.0;
+    paint_logo(ui.painter(), r);
+}
+
+fn paint_logo(p: &egui::Painter, r: Rect) {
+    let s = r.width() / 256.0;
     let at = |x: f32, y: f32| pos2(r.left() + x * s, r.top() + y * s);
     let cr = |v: f32| CornerRadius::same((v * s).round().clamp(0.0, 255.0) as u8);
     let (amber, dark) = (Color32::from_rgb(255, 176, 32), Color32::from_rgb(16, 19, 24));
@@ -999,6 +1029,252 @@ fn logo(ui: &mut Ui, size: f32) {
     };
     p.add(arc(26.0, 1.0));
     p.add(arc(48.0, 0.55));
+}
+
+fn section(title: &str) -> usize {
+    if title.starts_with("Drive") {
+        1
+    } else if ["CPU", "Memory", "GPU", "Video"].iter().any(|p| title.starts_with(p)) {
+        0
+    } else {
+        2
+    }
+}
+
+fn fps_color(ui: &Ui, fps: u32) -> Color32 {
+    if fps >= 50 {
+        good_fg(ui)
+    } else if fps >= 30 {
+        ui.visuals().warn_fg_color
+    } else {
+        ui.visuals().error_fg_color
+    }
+}
+
+fn fps_card(ui: &mut Ui, title: &str, sub: &str, r: (u32, u32)) {
+    let mid = (r.0 + r.1) / 2;
+    let c = fps_color(ui, mid);
+    Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(14)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).color(weak(ui)));
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 42.0), Layout::left_to_right(Align::Max), |ui| {
+            ui.label(RichText::new(format!("{}–{}", r.0, r.1)).font(FontId::new(34.0, bold())).color(c));
+            ui.label(RichText::new("FPS").color(weak(ui)));
+        });
+        bar(ui, mid as f32 / 120.0, ui.available_width(), c);
+        ui.add_space(4.0);
+        note(ui, sub);
+    });
+}
+
+/// "Label 17–25 FPS" for a right-to-left suffix.
+fn fps_text(ui: &mut Ui, label: &str, r: (u32, u32)) {
+    let c = fps_color(ui, (r.0 + r.1) / 2);
+    ui.label(RichText::new(format!("{}–{} FPS", r.0, r.1)).color(c));
+    ui.label(RichText::new(label).color(weak(ui)));
+}
+
+fn pill(ui: &mut Ui, text: &str) {
+    let a = ui.visuals().hyperlink_color;
+    Frame::new()
+        .fill(accent(ui).gamma_multiply(0.2))
+        .corner_radius(CornerRadius::same(255))
+        .inner_margin(Margin::symmetric(9, 2))
+        .show(ui, |ui| ui.label(bold_text(text).color(a).small()));
+}
+
+fn number_badge(ui: &mut Ui, n: usize) {
+    let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+    let a = accent(ui);
+    ui.painter().circle_filled(r.center(), 12.0, a.gamma_multiply(0.2));
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, n.to_string(), FontId::new(13.0, bold()), ui.visuals().hyperlink_color);
+}
+
+/// A column of `width` in the middle of the available space.
+fn centered<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let pad = ((ui.available_width() - width) / 2.0).max(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width().min(width));
+            add(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+fn page_title(ui: &mut Ui, title: &str, sub: &str) {
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(title).font(FontId::new(26.0, bold())));
+        ui.add_space(4.0);
+        let c = weak(ui);
+        ui.add(egui::Label::new(RichText::new(sub).color(c)).wrap());
+    });
+    ui.add_space(20.0);
+}
+
+/// Back on the left, the page's actions on the right. Returns whether Back was pressed.
+fn wizard_footer(ui: &mut Ui, back: bool, right: impl FnOnce(&mut Ui)) -> bool {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let pressed = back && ui.add(egui::Button::new("Back").min_size(vec2(80.0, 38.0))).clicked();
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
+        pressed
+    })
+    .inner
+}
+
+fn page_dots(ui: &mut Ui, current: usize, n: usize) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+    let total = (n - 1) as f32 * 14.0 + 22.0;
+    let mut x = r.center().x - total / 2.0;
+    for i in 0..n {
+        let w = if i == current { 22.0 } else { 8.0 };
+        let c = match i.cmp(&current) {
+            std::cmp::Ordering::Equal => accent(ui),
+            std::cmp::Ordering::Less => accent(ui).gamma_multiply(0.45),
+            _ => ui.visuals().widgets.hovered.bg_fill,
+        };
+        ui.painter().rect_filled(Rect::from_min_size(pos2(x, r.top()), vec2(w, 8.0)), CornerRadius::same(4), c);
+        x += w + 6.0;
+    }
+}
+
+fn check_row(ui: &mut Ui, first: bool, state: Step, title: &str, sub: &str, action: Option<(&str, &str)>) {
+    row_with(
+        ui,
+        first,
+        |ui| {
+            ui.horizontal(|ui| {
+                step_icon(ui, state);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(bold_text(title));
+                    let c = match state {
+                        Step::Failed => ui.visuals().error_fg_color,
+                        Step::Warn => ui.visuals().warn_fg_color,
+                        _ => weak(ui),
+                    };
+                    ui.add(egui::Label::new(RichText::new(sub).color(c).small()).wrap());
+                });
+            });
+        },
+        |ui| {
+            if let Some((label, url)) = action {
+                if ui.button(label).clicked() {
+                    open_url(url);
+                }
+            }
+        },
+    );
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    List,
+    Gauge,
+    Pulse,
+}
+
+/// A small accent-tinted illustration tile.
+fn feature_icon(ui: &mut Ui, icon: Icon, size: f32) {
+    let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let a = accent(ui);
+    let p = ui.painter();
+    let s = size / 40.0;
+    p.rect_filled(r, CornerRadius::same((size * 0.28) as u8), a.gamma_multiply(0.18));
+    let c = r.center();
+    let st = Stroke::new(2.4 * s, a);
+    let at = |x: f32, y: f32| c + vec2(x * s, y * s);
+    match icon {
+        Icon::List => {
+            for y in [-8.0, 0.0, 8.0] {
+                p.line_segment([at(-11.0, y), at(-8.5, y + 2.5)], st);
+                p.line_segment([at(-8.5, y + 2.5), at(-4.5, y - 2.5)], st);
+                p.line_segment([at(0.0, y), at(11.0, y)], st);
+            }
+        }
+        Icon::Gauge => {
+            let centre = at(0.0, 5.0);
+            let arc: Vec<Pos2> = (0..=20)
+                .map(|i| {
+                    let t = std::f32::consts::PI * (1.0 + i as f32 / 20.0);
+                    centre + vec2(t.cos(), t.sin()) * 12.0 * s
+                })
+                .collect();
+            p.add(Shape::line(arc, st));
+            let t = std::f32::consts::PI * 1.72;
+            p.line_segment([centre, centre + vec2(t.cos(), t.sin()) * 9.0 * s], st);
+            p.circle_filled(centre, 2.6 * s, a);
+        }
+        Icon::Pulse => {
+            let pts = [(-13.0, 2.0), (-6.0, 2.0), (-3.0, -8.0), (1.0, 10.0), (4.0, 2.0), (13.0, 2.0)];
+            p.add(Shape::line(pts.iter().map(|(x, y)| at(*x, *y)).collect(), st));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Mock {
+    Launch,
+    Login,
+    Drive,
+}
+
+/// A tiny drawing of a window, for the "how it works" steps.
+fn mock(ui: &mut Ui, m: Mock) {
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, (w * 0.62).min(150.0)), Sense::hover());
+    let v = ui.visuals();
+    let (hair, a, text, field) = (hairline(ui), accent(ui), v.text_color(), v.widgets.inactive.bg_fill);
+    let p = ui.painter();
+    p.rect(r, CornerRadius::same(10), v.window_fill, Stroke::new(1.0, hair), egui::StrokeKind::Inside);
+    let bar_y = r.top() + 20.0;
+    p.hline(r.x_range(), bar_y, Stroke::new(1.0, hair));
+    for i in 0..3 {
+        p.circle_filled(pos2(r.right() - 12.0 - i as f32 * 11.0, r.top() + 10.0), 3.2, hair);
+    }
+    let body = Rect::from_min_max(pos2(r.left(), bar_y), r.max).shrink(12.0);
+    let line = |x: f32, y: f32, len: f32, h: f32, c: Color32| {
+        p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(len, h)), CornerRadius::same((h / 2.0) as u8), c)
+    };
+    match m {
+        Mock::Launch => {
+            line(body.left(), body.top() + 2.0, body.width() * 0.45, 10.0, text.gamma_multiply(0.7));
+            line(body.left(), body.top() + 18.0, body.width() * 0.65, 6.0, field);
+            let pill = Rect::from_center_size(pos2(body.center().x, body.bottom() - 15.0), vec2(body.width() * 0.5, 28.0));
+            p.rect_filled(pill, CornerRadius::same(14), a);
+            p.text(pill.center(), Align2::CENTER_CENTER, "Launch", FontId::new(12.5, bold()), text_on(a));
+        }
+        Mock::Login => {
+            p.text(pos2(body.center().x, body.top() + 4.0), Align2::CENTER_TOP, "HaulMP", FontId::new(12.5, bold()), text);
+            let fw = body.width() * 0.7;
+            for (i, y) in [24.0, 44.0].iter().enumerate() {
+                let f = Rect::from_min_size(pos2(body.center().x - fw / 2.0, body.top() + y), vec2(fw, 14.0));
+                p.rect_filled(f, CornerRadius::same(4), field);
+                line(f.left() + 6.0, f.center().y - 2.0, fw * if i == 0 { 0.35 } else { 0.25 }, 4.0, text.gamma_multiply(0.35));
+            }
+            let b = Rect::from_center_size(pos2(body.center().x, body.top() + 78.0), vec2(fw * 0.6, 20.0));
+            if b.bottom() < body.bottom() + 6.0 {
+                p.rect_filled(b, CornerRadius::same(10), a);
+                p.text(b.center(), Align2::CENTER_CENTER, "Log in", FontId::new(11.0, bold()), text_on(a));
+            }
+        }
+        Mock::Drive => {
+            let s = body.height().min(body.width());
+            paint_logo(p, Rect::from_center_size(body.center(), vec2(s, s)));
+        }
+    }
+}
+
+fn bar(ui: &mut Ui, frac: f32, width: f32, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(3), ui.visuals().widgets.inactive.bg_fill);
+    let mut f = r;
+    f.set_width((r.width() * frac.clamp(0.0, 1.0)).max(6.0));
+    p.rect_filled(f, CornerRadius::same(3), color);
 }
 
 fn step_icon(ui: &mut Ui, state: Step) {
@@ -1053,10 +1329,29 @@ impl eframe::App for App {
             }
         });
         self.toast_ui(ui.ctx());
+        self.screenshot(ui.ctx());
     }
 }
 
 impl App {
+    /// --screenshot FILE: once data has loaded and any check is done, save the window as PNG and quit.
+    fn screenshot(&mut self, ctx: &egui::Context) {
+        let Some((path, requested)) = &mut self.shot else { return };
+        let ready = ctx.input(|i| i.time) > 4.0 && !self.bench_running && !self.live_fetching;
+        if *requested || !ready {
+            return;
+        }
+        *requested = true;
+        let (path, ctx2) = (path.clone(), ctx.clone());
+        ctx.request_screenshot(move |img| {
+            if let Err(e) = save_png(&path, &img) {
+                eprintln!("screenshot failed: {e}");
+            }
+            ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx2.request_repaint();
+        });
+    }
+
     /// A header bar with a centred view switcher.
     fn header(&mut self, ui: &mut Ui) {
         let bar = ui
@@ -1133,107 +1428,30 @@ impl App {
     // -------------------------------------------------------------- onboarding
 
     fn onboarding_ui(&mut self, ui: &mut Ui) {
-        let Some(ob) = &self.onboarding else { return };
-        let (running, finished) = (ob.running, ob.finished);
-        let steps = ob.steps.clone();
-        let started = steps[0].0 != Step::Waiting;
+        let Some(page) = self.onboarding.as_ref().map(|o| o.page) else { return };
+        let mut go: Option<usize> = None;
         let (mut start, mut finish, mut skip) = (false, false, false);
-
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            let pad = ((ui.available_width() - 620.0) / 2.0).max(0.0);
-            ui.horizontal(|ui| {
-                ui.add_space(pad);
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width().min(620.0));
-                    ui.add_space(20.0);
-                    ui.vertical_centered(|ui| {
-                        logo(ui, 112.0);
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(if finished == Some(true) { "All Set" } else { "Welcome to HaulMP Control" }).font(FontId::new(26.0, bold())));
-                        ui.add_space(4.0);
-                        let c = weak(ui);
-                        ui.label(
-                            RichText::new(if finished == Some(true) {
-                                "Launch starts Steam if it isn't running, then HaulMP."
-                            } else {
-                                "This sets up everything HaulMP needs on Linux.\nYou don't need a terminal or anything else installed."
-                            })
-                            .color(c),
-                        );
-                    });
-                    ui.add_space(22.0);
-
-                    group(ui, "", |ui| {
-                        for (i, ((state, text), (name, desc))) in steps.iter().zip(STEPS).enumerate() {
-                            row_with(
-                                ui,
-                                i == 0,
-                                |ui| {
-                                    ui.horizontal(|ui| {
-                                        step_icon(ui, *state);
-                                        ui.add_space(6.0);
-                                        ui.vertical(|ui| {
-                                            ui.label(name);
-                                            let c = match state {
-                                                Step::Failed => ui.visuals().error_fg_color,
-                                                Step::Warn => ui.visuals().warn_fg_color,
-                                                _ => weak(ui),
-                                            };
-                                            ui.add(egui::Label::new(RichText::new(if text.is_empty() { desc } else { text.as_str() }).color(c).small()).wrap());
-                                        });
-                                    });
-                                },
-                                |_| {},
-                            );
-                        }
-                    });
-
-                    if finished == Some(true) {
-                        group(ui, "", |ui| {
-                            row(ui, true, "Add to the application menu", "Start HaulMP Control like any other game", |ui| {
-                                if let Some(ob) = &mut self.onboarding {
-                                    switch(ui, &mut ob.menu_entry);
-                                }
-                            });
-                        });
-                    }
-
-                    ui.vertical_centered(|ui| {
-                        if finished == Some(true) {
-                            finish = suggested(ui, "Start Driving", true).clicked();
-                        } else {
-                            let label = if running { "Setting Up…" } else if finished == Some(false) { "Try Again" } else { "Set Up" };
-                            start = suggested(ui, label, !running).clicked();
-                            if !started {
-                                ui.add_space(6.0);
-                                note(ui, "Downloads HaulMP-Setup.exe from haulmp.com and Microsoft Edge WebView2 from microsoft.com.");
-                            }
-                            if self.state.setup_done || finished == Some(false) {
-                                ui.add_space(4.0);
-                                skip = ui.add(egui::Button::new("Skip").frame_when_inactive(false)).clicked();
-                            }
-                        }
-                    });
-
-                    if started {
-                        ui.add_space(14.0);
-                        egui::CollapsingHeader::new("Details").default_open(finished == Some(false)).show(ui, |ui| {
-                            let lines: Vec<&(String, String)> = self.logs.iter().filter(|(s, _)| s == "setup").collect();
-                            card(ui, 10, |ui| {
-                                ScrollArea::vertical().max_height(200.0).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
-                                    for (_, l) in lines {
-                                        let c = if is_alert(l) { ui.visuals().error_fg_color } else { ui.visuals().text_color() };
-                                        ui.label(RichText::new(l).monospace().color(c));
-                                    }
-                                });
-                            });
-                        });
-                    }
-                });
+            centered(ui, 680.0, |ui| {
+                ui.add_space(6.0);
+                page_dots(ui, page, 4);
+                ui.add_space(22.0);
+                match page {
+                    0 => self.intro_welcome(ui, &mut go, &mut skip),
+                    1 => self.intro_checklist(ui, &mut go, &mut start),
+                    2 => self.intro_setup(ui, &mut go, &mut start),
+                    _ => self.intro_done(ui, &mut finish),
+                }
+                ui.add_space(24.0);
             });
         });
-
+        if let (Some(p), Some(ob)) = (go, &mut self.onboarding) {
+            ob.page = p;
+        }
         if start {
+            if let Some(ob) = &mut self.onboarding {
+                ob.page = 2;
+            }
             self.run_setup();
         }
         if finish {
@@ -1242,6 +1460,206 @@ impl App {
         if skip {
             self.onboarding = None;
         }
+    }
+
+    fn intro_welcome(&mut self, ui: &mut Ui, go: &mut Option<usize>, skip: &mut bool) {
+        ui.vertical_centered(|ui| {
+            logo(ui, 120.0);
+            ui.add_space(12.0);
+            ui.label(RichText::new("Welcome to HaulMP Control").font(FontId::new(28.0, bold())));
+            ui.add_space(4.0);
+            let c = weak(ui);
+            ui.label(RichText::new("Drive HaulMP, the Euro Truck Simulator 2 multiplayer, on Linux.\nSetting it up takes about five minutes and one click.").color(c));
+        });
+        ui.add_space(24.0);
+        group(ui, "", |ui| {
+            let rows = [
+                (Icon::List, "Sets everything up for you", "Finds your game, downloads HaulMP and prepares Proton. No terminal, nothing to install."),
+                (Icon::Gauge, "Tells you how well it will run", "A quick PC check with an FPS estimate and the settings that help most."),
+                (Icon::Pulse, "Shows what's going on", "HaulMP's logs live, who's online right now and upcoming convoys."),
+            ];
+            for (i, (icon, title, sub)) in rows.into_iter().enumerate() {
+                row_with(
+                    ui,
+                    i == 0,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            feature_icon(ui, icon, 40.0);
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(bold_text(title));
+                                note(ui, sub);
+                            });
+                        });
+                    },
+                    |_| {},
+                );
+            }
+        });
+        ui.vertical_centered(|ui| {
+            if suggested(ui, "Get Started", true).clicked() {
+                *go = Some(1);
+            }
+            if self.state.setup_done {
+                ui.add_space(4.0);
+                *skip = ui.add(egui::Button::new("Skip").frame_when_inactive(false)).clicked();
+            }
+        });
+    }
+
+    fn intro_checklist(&mut self, ui: &mut Ui, go: &mut Option<usize>, start: &mut bool) {
+        page_title(ui, "Before We Start", "HaulMP Control checks these for you. Fix anything marked red, then press Check Again.");
+        let found = self.inst.is_ok();
+        let played = self.inst.as_ref().is_ok_and(|i| i.documents().is_dir());
+        let hdd = !self.hdd_rows().is_empty();
+        let err = self.inst.as_ref().err().cloned().unwrap_or_default();
+        group(ui, "", |ui| {
+            check_row(
+                ui,
+                true,
+                if found { Step::Done } else { Step::Failed },
+                "Steam and Euro Truck Simulator 2",
+                if found { "Found in your Steam library." } else { &err },
+                (!found).then_some(("Open in Steam", "steam://store/227300")),
+            );
+            check_row(
+                ui,
+                false,
+                if !found { Step::Waiting } else if played { Step::Done } else { Step::Warn },
+                "ETS2 started once",
+                if played { "Your ETS2 profile folder exists." } else { "Start ETS2 once from Steam, create a profile, then quit. HaulMP needs that profile." },
+                (found && !played).then_some(("Start ETS2", "steam://run/227300")),
+            );
+            check_row(
+                ui,
+                false,
+                if !found { Step::Waiting } else if hdd { Step::Failed } else { Step::Done },
+                "Game on an SSD",
+                if hdd {
+                    "ETS2 is on a hard drive and HaulMP times out there. In Steam: right-click ETS2 › Properties › Installed Files › Move install folder."
+                } else {
+                    "HaulMP checks several GB of files at every start. An SSD does that in seconds."
+                },
+                None,
+            );
+            check_row(ui, false, Step::Waiting, "A HaulMP account", "Free. You log in when HaulMP starts for the first time.", Some(("Create Account", "https://haulmp.com")));
+        });
+        let mut refresh = false;
+        if wizard_footer(ui, true, |ui| {
+            *start = suggested(ui, "Continue", found).on_disabled_hover_text("Install ETS2 in Steam first").clicked();
+            refresh = ui.button("Check Again").clicked();
+        }) {
+            *go = Some(0);
+        }
+        if refresh {
+            self.refresh();
+            self.toast("Checked again");
+        }
+    }
+
+    fn intro_setup(&mut self, ui: &mut Ui, go: &mut Option<usize>, start: &mut bool) {
+        let Some(ob) = &self.onboarding else { return };
+        let (running, finished, steps) = (ob.running, ob.finished, ob.steps.clone());
+        let failed = finished == Some(false);
+        page_title(
+            ui,
+            if failed { "Setup Hit a Problem" } else { "Setting Things Up" },
+            if failed { "Read the red line below and fix it, then press Try Again." } else { "This takes a few minutes, mostly for Microsoft WebView2. Nothing needs your input." },
+        );
+        let done = steps.iter().filter(|s| matches!(s.0, Step::Done | Step::Warn)).count();
+        ui.add(egui::ProgressBar::new(done as f32 / steps.len() as f32).desired_height(8.0).corner_radius(CornerRadius::same(4)).animate(running));
+        ui.add_space(14.0);
+        group(ui, "", |ui| {
+            for (i, ((state, text), (name, desc))) in steps.iter().zip(STEPS).enumerate() {
+                check_row(ui, i == 0, *state, name, if text.is_empty() { desc } else { text.as_str() }, None);
+            }
+        });
+        if steps[0].0 != Step::Waiting {
+            egui::CollapsingHeader::new("Details").default_open(failed).show(ui, |ui| {
+                let lines: Vec<&(String, String)> = self.logs.iter().filter(|(s, _)| s == "setup").collect();
+                card(ui, 10, |ui| {
+                    ScrollArea::vertical().max_height(200.0).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
+                        for (_, l) in lines {
+                            let c = if is_alert(l) { ui.visuals().error_fg_color } else { ui.visuals().text_color() };
+                            ui.label(RichText::new(l).monospace().color(c));
+                        }
+                    });
+                });
+            });
+            ui.add_space(8.0);
+        }
+        if wizard_footer(ui, !running, |ui| {
+            let label = if running { "Setting Up…" } else if failed { "Try Again" } else { "Start" };
+            *start = suggested(ui, label, !running).clicked();
+        }) {
+            *go = Some(1);
+        }
+    }
+
+    fn intro_done(&mut self, ui: &mut Ui, finish: &mut bool) {
+        page_title(ui, "You're Ready to Drive", "Here's what happens when you press Launch.");
+        ui.columns(3, |cols| {
+            let steps = [
+                (Mock::Launch, "Press Launch", "Steam starts if it isn't running, then HaulMP."),
+                (Mock::Login, "Log in to HaulMP", "Its window opens. The very first start can take a minute."),
+                (Mock::Drive, "Pick a profile and drive", "HaulMP opens ETS2 for you. Choose your profile and go."),
+            ];
+            for (i, (col, (m, title, sub))) in cols.iter_mut().zip(steps).enumerate() {
+                // columns justify text by default; plain left-aligned text reads better here
+                col.with_layout(Layout::top_down(Align::Min), |ui| {
+                mock(ui, m);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    number_badge(ui, i + 1);
+                    ui.label(bold_text(title));
+                });
+                note(ui, sub);
+                });
+            }
+        });
+        ui.add_space(24.0);
+        let summary = self.estimate.as_ref().map(|e| e.summary.clone());
+        group(ui, "Good to Know", |ui| {
+            row(ui, true, "Something not working?", "The Play tab shows HaulMP's logs live. Press Copy there to share them when you ask for help.", |_| {});
+            if let Some(s) = &summary {
+                row(ui, false, "How it will run", s, |_| {});
+            }
+            row(ui, false, "Add to the application menu", "Start HaulMP Control like any other game", |ui| {
+                if let Some(ob) = &mut self.onboarding {
+                    switch(ui, &mut ob.menu_entry);
+                }
+            });
+        });
+        wizard_footer(ui, false, |ui| *finish = suggested(ui, "Start Driving", true).clicked());
+    }
+
+    /// Steam → HaulMP → ETS2, live from the process scan, while a launch is under way.
+    fn launch_tracker(&mut self, ui: &mut Ui) {
+        let names: Vec<String> = self.procs.iter().map(|p| p.name.to_lowercase()).collect();
+        let ets2 = names.iter().any(|n| n.contains("eurotrucks2"));
+        let haulmp = ets2 || names.iter().any(|n| n.contains("haulmp"));
+        if !haulmp && !self.launch_at.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) {
+            return;
+        }
+        let stages = [
+            (self.steam_up || haulmp, "Steam", "Starting Steam…"),
+            (haulmp, "HaulMP", "Starting HaulMP. The very first start can take a minute."),
+            (ets2, "Euro Truck Simulator 2", "Log in to HaulMP in its window. HaulMP then starts ETS2."),
+        ];
+        let current = stages.iter().position(|s| !s.0);
+        panel(ui, "", |ui| {
+            ui.horizontal(|ui| {
+                for (i, (ok, name, _)) in stages.iter().enumerate() {
+                    if i > 0 {
+                        ui.label(RichText::new("  →  ").color(weak(ui)));
+                    }
+                    step_icon(ui, if *ok { Step::Done } else if Some(i) == current { Step::Running } else { Step::Waiting });
+                    ui.label(if Some(i) == current { bold_text(*name) } else { RichText::new(*name) });
+                }
+            });
+            ui.add_space(4.0);
+            note(ui, current.map(|i| stages[i].2).unwrap_or("You're on the road. Drive safe!"));
+        });
     }
 
     // -------------------------------------------------------------- play
@@ -1306,6 +1724,7 @@ impl App {
             _ => {}
         }
         ui.add_space(16.0);
+        self.launch_tracker(ui);
 
         let left_w = (ui.available_width() * 0.38).clamp(340.0, 480.0);
         ui.horizontal_top(|ui| {
@@ -1589,20 +2008,48 @@ impl App {
     // -------------------------------------------------------------- system
 
     fn system_tab(&mut self, ui: &mut Ui) {
+        let has = self.estimate.is_some() || !self.bench.is_empty();
+        if !has && !self.bench_running {
+            ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                centered(ui, 560.0, |ui| {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| {
+                        feature_icon(ui, Icon::Gauge, 96.0);
+                        ui.add_space(16.0);
+                        ui.label(RichText::new("How Well Will ETS2 Run?").font(FontId::new(26.0, bold())));
+                        ui.add_space(4.0);
+                        let c = weak(ui);
+                        ui.label(RichText::new("A 20-second check of your CPU, graphics card, memory and drives. You get an FPS estimate and the settings that help most.").color(c));
+                        ui.add_space(18.0);
+                        if suggested(ui, "Run Check", true).clicked() {
+                            self.run_bench();
+                        }
+                        ui.add_space(6.0);
+                        note(ui, "The drive test writes and reads a 256 MB temporary file, then deletes it.");
+                    });
+                });
+            });
+            return;
+        }
+
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.heading("System Check");
                 let c = weak(ui);
-                ui.label(RichText::new("Tests this PC against what ETS2 under Proton and HaulMP need. The drive test writes and reads a 256 MB temporary file.").color(c));
+                ui.label(RichText::new("How ETS2 with HaulMP will run on this PC, and what to change.").color(c));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if suggested(ui, if self.bench_running { "Checking…" } else { "Run Check" }, !self.bench_running).clicked() {
+                if suggested(ui, if self.bench_running { "Checking…" } else { "Check Again" }, !self.bench_running).clicked() {
                     self.run_bench();
                 }
                 ui.add_space(4.0);
-                if ui.add_enabled(!self.bench.is_empty(), egui::Button::new("Copy Report")).on_hover_text("For bug reports").clicked() {
+                if ui.add_enabled(!self.bench_running, egui::Button::new("Copy Report")).on_hover_text("For bug reports").clicked() {
                     let mut r = vec![format!("HaulMP Control {VERSION} system check")];
+                    if let Some(e) = &self.estimate {
+                        r.push(e.summary.clone());
+                        r.extend(e.presets.iter().map(|p| format!("{}: open roads {}-{} FPS, hotspots {}-{} FPS", p.name, p.open.0, p.open.1, p.busy.0, p.busy.1)));
+                    }
                     r.extend(self.bench.iter().map(|i| format!("[{}] {}: {}", kind_label(i.kind), i.title, i.value)));
                     ui.ctx().copy_text(r.join("\n"));
                     self.toast("Report copied");
@@ -1610,39 +2057,107 @@ impl App {
             });
         });
         ui.add_space(16.0);
+
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            group(ui, "Results", |ui| {
-                if self.bench.is_empty() {
-                    let sub = if self.bench_running { "Checking…" } else { "Press Run Check. It takes about 20 seconds." };
-                    row(ui, true, "Not run yet", sub, |ui| {
-                        if self.bench_running {
+            match self.estimate.clone() {
+                Some(e) => self.estimate_ui(ui, &e),
+                None => {
+                    panel(ui, "", |ui| {
+                        ui.horizontal(|ui| {
                             ui.add(egui::Spinner::new());
-                        }
+                            ui.label(bold_text("Checking your PC…"));
+                        });
+                        note(ui, "Your FPS estimate appears here when every check is done. It takes about 20 seconds.");
                     });
                 }
-                for (i, it) in self.bench.iter().enumerate() {
-                    row_with(
-                        ui,
-                        i == 0,
-                        |ui| {
-                            ui.label(it.title.as_str());
-                            ui.add(egui::Label::new(RichText::new(&it.value).color(weak(ui))).wrap());
-                            if !it.detail.is_empty() {
-                                note(ui, it.detail.clone());
-                            }
-                        },
-                        |ui| {
-                            ui.label(RichText::new(kind_label(it.kind)).color(kind_fg(ui, it.kind)));
-                            dot(ui, kind_color(it.kind));
-                        },
-                    );
+            }
+            for (s, name) in ["Hardware", "Drives", "Game and Linux"].iter().enumerate() {
+                let items: Vec<&Item> = self.bench.iter().filter(|it| section(&it.title) == s).collect();
+                if items.is_empty() {
+                    continue;
                 }
-                if self.bench_running && !self.bench.is_empty() {
-                    row(ui, false, "Checking…", "", |ui| {
-                        ui.add(egui::Spinner::new());
-                    });
-                }
+                group(ui, name, |ui| {
+                    for (i, it) in items.into_iter().enumerate() {
+                        row_with(
+                            ui,
+                            i == 0,
+                            |ui| {
+                                ui.label(it.title.as_str());
+                                ui.add(egui::Label::new(RichText::new(&it.value).color(weak(ui))).wrap());
+                                if !it.detail.is_empty() && it.kind != Kind::Good {
+                                    note(ui, it.detail.clone());
+                                }
+                            },
+                            |ui| {
+                                ui.label(RichText::new(kind_label(it.kind)).color(kind_fg(ui, it.kind)));
+                                dot(ui, kind_color(it.kind));
+                            },
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    fn estimate_ui(&self, ui: &mut Ui, e: &sys::Estimate) {
+        let high = e.presets.iter().find(|p| p.name == "High").unwrap_or(&e.presets[0]);
+        panel(ui, "What to Expect", |ui| {
+            ui.columns(2, |cols| {
+                fps_card(&mut cols[0], "Open roads", "Driving between cities", high.open);
+                fps_card(&mut cols[1], "Busy hotspots", "Prague–Frankfurt, big convoys, city centres", high.busy);
             });
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(e.summary.as_str()).wrap());
+            note(
+                ui,
+                format!(
+                    "Estimate for the High preset at 1080p to 1440p. {}",
+                    if e.gpu_known { "Mods, weather and traffic change the real numbers." } else { "Your graphics card is not in the list, so the graphics part is a guess." }
+                ),
+            );
+        });
+        group(ui, "Presets", |ui| {
+            for (i, p) in e.presets.iter().enumerate() {
+                row_with(
+                    ui,
+                    i == 0,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(bold_text(p.name));
+                            if p.name == e.recommended {
+                                pill(ui, "Recommended");
+                            }
+                        });
+                    },
+                    |ui| {
+                        fps_text(ui, "Hotspots", p.busy);
+                        ui.add_space(18.0);
+                        fps_text(ui, "Open roads", p.open);
+                    },
+                );
+            }
+        });
+        group(ui, "Get More FPS", |ui| {
+            for (i, t) in e.tips.iter().enumerate() {
+                row_with(
+                    ui,
+                    i == 0,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            number_badge(ui, i + 1);
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.label(bold_text(t.title));
+                                note(ui, t.how);
+                            });
+                        });
+                    },
+                    |ui| {
+                        let c = if t.gain == "Big" { ui.visuals().hyperlink_color } else { weak(ui) };
+                        ui.label(RichText::new(format!("{} gain", t.gain)).color(c));
+                    },
+                );
+            }
         });
     }
 
@@ -1745,6 +2260,15 @@ fn chart(ui: &mut Ui, pts: &[(f64, f64)]) {
             p.galley(pos, galley, Color32::WHITE);
         }
     }
+}
+
+fn save_png(path: &std::path::Path, img: &egui::ColorImage) -> Result<(), String> {
+    let file = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+    let mut enc = png::Encoder::new(file, img.size()[0] as u32, img.size()[1] as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let data: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    enc.write_header().and_then(|mut w| w.write_image_data(&data)).map_err(|e| e.to_string())
 }
 
 fn is_alert(line: &str) -> bool {
