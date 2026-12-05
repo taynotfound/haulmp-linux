@@ -1,6 +1,6 @@
 [package]
 name = "haulmp-control"
-version = "0.2.0"
+version = "0.3.0"
 license = "MIT"
 edition = "2024"
 description = "Unofficial Linux launcher for HaulMP (Euro Truck Simulator 2 multiplayer). Made by Tay März, taymaerz.de. Not affiliated with HaulMP or haulmp.online."
