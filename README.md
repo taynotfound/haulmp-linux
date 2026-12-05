@@ -117,3 +117,7 @@ Pushing a tag such as `v0.2.0` also publishes a release with the AppImage attach
 Releases include a `.zsync` file, so AppImageUpdate and Gear Lever can update the app.
 
 Font fallback: [Inter](https://rsms.me/inter/) (SIL Open Font License, see `assets/Inter-LICENSE.txt`).
+
+## License
+
+MIT, see [LICENSE](LICENSE). The bundled Inter font is under the SIL Open Font License (`assets/Inter-LICENSE.txt`).
