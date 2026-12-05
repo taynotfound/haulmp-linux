@@ -1463,7 +1463,7 @@ impl App {
             let rows = [
                 (Icon::List, "Sets everything up for you", "Finds your game, downloads HaulMP and prepares Proton. No terminal, nothing to install."),
                 (Icon::Gauge, "Tells you how well it will run", "A quick PC check with an FPS estimate and the settings that help most."),
-                (Icon::Pulse, "Shows what's going on", "HaulMP's logs live, who's online right now and upcoming convoys."),
+                (Icon::Pulse, "Shows what's going on", "HaulMP's logs live, who's online right now and what's happening on the road."),
             ];
             for (i, (icon, title, sub)) in rows.into_iter().enumerate() {
                 row_with(
